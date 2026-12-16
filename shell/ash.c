@@ -5339,7 +5339,7 @@ struct forkshell_args {
 	void *arg;
 };
 
-/* Entered on a fresh stack in a copy of the parent's memory. */
+/* Entered in a copy of the parent's memory, below forkshell()'s frame. */
 static int
 forkshell_callback(void *varg)
 {
@@ -5366,25 +5366,21 @@ static int
 forkshell(struct job *jp, union node *n, int mode,
 		forkshell_child_t *child, void *arg)
 {
-	/* Subshells run arbitrary recursive shell code: give them the same
-	 * stack as the main process rather than bb_clone's small one. */
-	enum { CHILD_STACK_SIZE = 8 * 1024 * 1024 };
 	struct forkshell_args args = { jp, n, mode, child, arg };
 	void *stack;
 	int pid;
 
 	TRACE(("forkshell(%%%d, %p, %d) called\n", jobno(jp), n, mode));
-	pid = -1;
-	stack = malloc(CHILD_STACK_SIZE);
-	if (stack) {
-		int err;
-
-		pid = clone(forkshell_callback, (char *)stack + CHILD_STACK_SIZE,
-				SIGCHLD, &args);
-		err = errno;
-		free(stack);
-		errno = err;
-	}
+	/* The child runs in a copy of this memory, where everything below
+	 * this frame is free stack: it continues there with the room the
+	 * parent has left, as a forked child would.  A separately allocated
+	 * stack would grow the memory for good and be copied by every later
+	 * fork.  Leave a gap below the frame address for what is still live
+	 * when the memory is copied: this frame's locals (args) and clone()'s
+	 * own frame.  Those take a few hundred bytes; 4 KiB leaves ample room
+	 * at any optimisation level. */
+	stack = (void *)(((uintptr_t)__builtin_frame_address(0) - 4096) & ~(uintptr_t)15);
+	pid = clone(forkshell_callback, stack, SIGCHLD, &args);
 	if (pid < 0) {
 		TRACE(("Fork failed, errno=%d", errno));
 		if (jp)
