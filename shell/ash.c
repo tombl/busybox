@@ -195,6 +195,7 @@
 
 #include <fnmatch.h>
 #include <sched.h> /* for clone() */
+#include <spawn.h> /* for the posix_spawn fast path */
 #include <sys/times.h>
 #include <sys/utsname.h> /* for setting $HOSTNAME */
 #include "busybox.h" /* for applet_names */
@@ -3647,6 +3648,9 @@ static struct job *makejob(/*union node *,*/ int);
  * a copy of the parent's memory and never returns to forkshell's caller. */
 typedef void forkshell_child_t(void *) NORETURN;
 static int forkshell(struct job *, union node *, int, forkshell_child_t *, void *);
+#if !BB_MMU
+static int spawn_simple(struct job *jp, union node *n, int mode, int in_fd, int out_fd, int close_fd, int literal);
+#endif
 static int waitforjob(struct job *);
 
 #if !JOBS
@@ -6715,6 +6719,10 @@ evalbackcmd(union node *n, struct backcmd *result
 	args.pip = pip;
 	args.ip = ip;
 	args.ic = ic;
+#if !BB_MMU
+	if (ctl != CTLBACKQ || !spawn_simple(jp, n, FORK_NOJOB,
+			-1, pip[ic], pip[ip], 1))
+#endif
 	forkshell(jp, n, FORK_NOJOB, evalbackcmd_child, &args);
 	/* parent */
 #if BASH_PROCESS_SUBST
@@ -8460,6 +8468,283 @@ static void shellexec(char *prog, char **argv, const char *path, int idx)
 	/* NOTREACHED */
 }
 
+#if !BB_MMU
+/*
+ * Without an MMU, forkshell() is a COPY clone: the child gets a snapshot of
+ * the whole shell memory, then execs in a second step. A simple external
+ * command in a non-interactive shell needs nothing from that snapshot:
+ * redirections and assignments were already applied in the parent, and
+ * execve resets caught signals itself. posix_spawn (a CLONE_VM|CLONE_VFORK
+ * clone that execs in place) starts it without copying anything.
+ *
+ * Returns 0 to make the caller fall back to forkshell(), which also
+ * produces the usual error message when the command cannot be run.
+ */
+/*
+ * posix_spawn() blocks the parent in a vfork until the child execs.  A stop
+ * signal that reaches the child before then (it is pending while the child
+ * runs with signals blocked, and delivered just before execve) stops the
+ * child while the parent cannot stop, so a job-controlling shell waiting on
+ * this one never sees its job stop: Ctrl-Z would hang it.  Spawn only when
+ * no terminal can send our process group a job-control stop, that is, when
+ * it is not the foreground group of a standard descriptor's terminal or of
+ * the controlling terminal.
+ */
+static int
+spawn_may_be_stopped(void)
+{
+	pid_t pgrp = getpgrp();
+	int fd;
+
+	for (fd = 0; fd <= 2; fd++)
+		if (tcgetpgrp(fd) == pgrp)
+			return 1;
+	fd = open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		pid_t fg = tcgetpgrp(fd);
+
+		close(fd);
+		if (fg == pgrp)
+			return 1;
+	}
+	return 0;
+}
+
+static int
+spawn_try(pid_t *pid, const char *cmd, char **argv, char **envp,
+		const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr)
+{
+	int err = posix_spawn(pid, cmd, fa, attr, argv, envp);
+	if (err == ENOEXEC && cmd != bb_busybox_exec_path) {
+		/* As tryexec(): run it as a script with ourselves. */
+		char *argv0 = argv[0];
+		argv[0] = (char *) cmd;
+		argv[-1] = (char *) "ash";
+		err = posix_spawn(pid, bb_busybox_exec_path, fa, attr, argv - 1, envp);
+		argv[0] = argv0;
+	}
+	return err;
+}
+
+/* Searches like shellexec() and spawns; 0 on success. */
+static int
+spawn_search(pid_t *pid, char **argv, const char *path, int idx,
+		const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr)
+{
+	char **envp = listvars(VEXPORT, VUNSET, /*strlist:*/ NULL, /*end:*/ NULL);
+	int err;
+
+	if (strchr(argv[0], '/') != NULL)
+		return spawn_try(pid, argv[0], argv, envp, fa, attr);
+	for (;;) {
+		if (padvance(&path, argv[0]) < 0)
+			return ENOENT;
+		if (--idx < 0 && pathopt == NULL) {
+			err = spawn_try(pid, stackblock(), argv, envp, fa, attr);
+			if (err != ENOENT && err != ENOTDIR)
+				return err;
+		}
+	}
+}
+
+/*
+ * Gives the program the signal dispositions forkchild() would.  Caught
+ * signals are reset by the exec and ignored ones are inherited, except
+ * that the top-level shell ignores SIGQUIT for itself only: a child resets
+ * it unless "trap '' QUIT" asked for it to be ignored, or it was ignored
+ * when the shell started (S_HARD_IGN).
+ */
+static int
+spawn_path(pid_t *pid, char **argv, const char *path, int idx,
+		const posix_spawn_file_actions_t *fa)
+{
+	posix_spawnattr_t attr;
+	sigset_t dfl;
+	int err;
+
+	if (!rootshell || sigmode[SIGQUIT - 1] != S_IGN
+	 || (trap[SIGQUIT] && trap[SIGQUIT][0] == '\0'))
+		return spawn_search(pid, argv, path, idx, fa, NULL);
+
+	err = posix_spawnattr_init(&attr);
+	if (err)
+		return err;
+	sigemptyset(&dfl);
+	sigaddset(&dfl, SIGQUIT);
+	err = posix_spawnattr_setsigdefault(&attr, &dfl);
+	if (!err)
+		err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+	if (!err)
+		err = spawn_search(pid, argv, path, idx, fa, &attr);
+	posix_spawnattr_destroy(&attr);
+	return err;
+}
+
+/* Whether expanding this word in the parent instead of a child is
+ * unobservable: no command substitution, arithmetic (including the offset
+ * and length of ${v:off:len}), ${v=...}, ${v?...} or dynamic variable.
+ * The caller also rules out "set -u", whose error would otherwise be
+ * raised in the parent. */
+static int
+word_is_pure(const char *p)
+{
+	for (; *p; p++) {
+		unsigned char c = *p;
+		if (c == CTLESC) {
+			if (!*++p)
+				break;
+			continue;
+		}
+		if (c == CTLBACKQ || c == CTLARI)
+			return 0;
+		if (c == CTLVAR) {
+			int sub = (unsigned char)p[1] & VSTYPE;
+			struct var *vp;
+
+			if (sub == VSASSIGN || sub == VSQUESTION)
+				return 0;
+#if BASH_SUBSTR
+			if (sub == VSSUBSTR)
+				return 0;
+#endif
+			/* $RANDOM and friends change state when read */
+			vp = *findvar(p + 2);
+			if (vp && (vp->flags & VDYNAMIC))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* A word that expands to itself: no control characters, globs or tilde. */
+static int
+word_is_literal(const char *p)
+{
+	if (*p == '~')
+		return 0;
+	for (; *p; p++) {
+		unsigned char c = *p;
+		if ((c >= CTL_FIRST && c <= CTL_LAST) || c == '*' || c == '?' || c == '[')
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * A pipeline element or command substitution is evaluated in a COPY-clone
+ * child.  When it is a plain simple command that resolves to an external
+ * program, spawn the program directly with the pipe ends in place
+ * instead.  Returns 1 if spawned (and recorded in jp), 0 to fall back to
+ * forkshell().
+ *
+ * literal: the caller is in the middle of expanding a word (command
+ * substitution), so expandarg()'s global state is in use: only take words
+ * that need no expansion.
+ */
+static int
+spawn_simple(struct job *jp, union node *n, int mode, int in_fd, int out_fd, int close_fd, int literal)
+{
+	struct stackmark smark;
+	struct arglist arglist;
+	struct strlist *sp;
+	struct cmdentry entry;
+	union node *argp;
+	posix_spawn_file_actions_t fa;
+	char **argv, **nargv;
+	int argc = 0, ok = 0;
+	pid_t pid;
+
+	if (iflag || xflag || (uflag && !literal)
+	 || (mode != FORK_NOJOB && mode != FORK_FG))
+		return 0;
+#if JOBS
+	if (jp && jp->jobctl)
+		return 0;
+#endif
+	if (!n || n->type != NCMD || n->ncmd.assign || n->ncmd.redirect || !n->ncmd.args)
+		return 0;
+	for (argp = n->ncmd.args; argp; argp = argp->narg.next)
+		if (argp->narg.backquote || !(literal ? word_is_literal : word_is_pure)(argp->narg.text))
+			return 0;
+	if (spawn_may_be_stopped())
+		return 0;
+
+	setstackmark(&smark);
+	if (literal) {
+		for (argp = n->ncmd.args; argp; argp = argp->narg.next)
+			argc++;
+		nargv = stalloc(sizeof(char *) * (argc + 2));
+		argv = ++nargv;
+		for (argp = n->ncmd.args; argp; argp = argp->narg.next)
+			*nargv++ = argp->narg.text;
+		*nargv = NULL;
+	} else {
+		/* $LINENO as evalcommand() would see it in the child */
+		int savelineno = lineno, saveerrlinno = errlinno;
+
+		errlinno = lineno = n->ncmd.linno;
+		arglist.lastp = &arglist.list;
+		for (argp = n->ncmd.args; argp; argp = argp->narg.next)
+			expandarg(argp, &arglist, EXP_FULL | EXP_TILDE);
+		*arglist.lastp = NULL;
+		lineno = savelineno;
+		errlinno = saveerrlinno;
+		for (sp = arglist.list; sp; sp = sp->next)
+			argc++;
+		if (argc == 0)
+			goto out;
+		nargv = stalloc(sizeof(char *) * (argc + 2));
+		argv = ++nargv;
+		for (sp = arglist.list; sp; sp = sp->next)
+			*nargv++ = sp->text;
+		*nargv = NULL;
+	}
+	find_command(argv[0], &entry, 0, pathval());
+	if (entry.cmdtype != CMDNORMAL)
+		goto out;
+
+	/* Any failure here (ENOMEM) falls back rather than spawn with the
+	 * pipe ends missing. */
+	if (posix_spawn_file_actions_init(&fa) != 0)
+		goto out;
+	if ((close_fd < 0 || posix_spawn_file_actions_addclose(&fa, close_fd) == 0)
+	 && (in_fd <= 0
+	    || (posix_spawn_file_actions_adddup2(&fa, in_fd, 0) == 0
+	       && posix_spawn_file_actions_addclose(&fa, in_fd) == 0))
+	 && (out_fd <= 1
+	    || (posix_spawn_file_actions_adddup2(&fa, out_fd, 1) == 0
+	       && posix_spawn_file_actions_addclose(&fa, out_fd) == 0))
+	) {
+		ok = spawn_path(&pid, argv, pathval(), entry.u.index, &fa) == 0;
+	}
+	posix_spawn_file_actions_destroy(&fa);
+	if (ok)
+		forkparent(jp, n, mode, pid);
+ out:
+	popstackmark(&smark);
+	return ok;
+}
+
+static int
+spawn_command(struct job *jp, union node *n, char **argv, const char *path, int idx)
+{
+	pid_t pid;
+
+	if (iflag)
+		return 0;
+#if JOBS
+	if (jp->jobctl)
+		return 0;
+#endif
+	if (spawn_may_be_stopped())
+		return 0;
+	if (spawn_path(&pid, argv, path, idx, NULL) != 0)
+		return 0;
+	forkparent(jp, n, FORK_FG, pid);
+	return 1;
+}
+#endif
+
 static void
 printentry(struct tblentry *cmdp)
 {
@@ -9853,6 +10138,10 @@ evalpipe(union node *n, int flags)
 		args.flags = flags;
 		args.prevfd = prevfd;
 		args.pip = pip;
+#if !BB_MMU
+		if (!spawn_simple(jp, lp->n, n->npipe.pipe_backgnd, prevfd,
+				pip[1], pip[1] >= 0 ? pip[0] : -1, 0))
+#endif
 		forkshell(jp, lp->n, n->npipe.pipe_backgnd, evalpipe_child, &args);
 		/* parent */
 		if (prevfd >= 0)
@@ -10748,6 +11037,10 @@ evalcommand(union node *cmd, int flags)
 			args.argv = argv;
 			args.path = path;
 			args.idx = cmdentry.u.index;
+#if !BB_MMU
+			if (spawn_command(jp, cmd, argv, path, cmdentry.u.index))
+				break; /* parent */
+#endif
 			forkshell(jp, cmd, FORK_FG, evalcommand_child, &args);
 			/* parent */
 			break;
