@@ -889,16 +889,7 @@ static void smix(uint8_t *B, size_t r, uint32_t N, uint32_t p, uint32_t t,
 
 static void alloc_region(yescrypt_region_t *region, size_t size)
 {
-	uint8_t *base;
-	int flags =
-# ifdef MAP_NOCORE /* huh? */
-		MAP_NOCORE |
-# endif
-		MAP_ANON | MAP_PRIVATE;
-
-	base = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
-	if (base == MAP_FAILED)
-		bb_die_memory_exhausted();
+	uint8_t *base = xmmap_anon(size);
 
 #if defined(MADV_HUGEPAGE)
 	/* Reduces mkpasswd qweRTY123@-+ '$y$jHT$123'
