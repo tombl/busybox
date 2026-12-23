@@ -6378,6 +6378,7 @@ vforkexec_child(void *varg)
 	struct vforkexec_args *args = varg;
 
 	forkchild(args->jp, args->n, FORK_FG);
+	bb_vfork_catch_stops();
 	sigclearmask();
 	shellexec(args->argv[0], args->argv, args->path, args->idx);
 	/* NOTREACHED */

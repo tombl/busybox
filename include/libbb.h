@@ -1402,6 +1402,7 @@ void BB_EXECVP_or_die(char **argv) NORETURN FAST_FUNC;
 int bb_vforked_child(void) FAST_FUNC;
 int bb_vfork_prepare(const void *token) FAST_FUNC;
 void bb_vfork_finish(pid_t pid, const void *token) FAST_FUNC;
+void bb_vfork_catch_stops(void) FAST_FUNC;
 /* A child with a private copy of memory calls this first, unless it was made
  * by fork(), daemon() or bb_clone(), which see to it. */
 void bb_forget_vforks(void) FAST_FUNC;
