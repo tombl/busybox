@@ -105,6 +105,38 @@ pid_t FAST_FUNC xclone(int (*child_func)(void *), unsigned flags, void *arg)
 	return pid;
 }
 
+struct piped_child_args {
+	char **argv;
+	struct fd_pair *to_prog;
+	struct fd_pair *from_prog;
+};
+
+static int piped_child(void *data)
+{
+	struct piped_child_args *args = data;
+
+	/* NB: close _first_, then move fds! */
+	close(args->to_prog->wr);
+	close(args->from_prog->rd);
+	xmove_fd(args->to_prog->rd, STDIN_FILENO);
+	xmove_fd(args->from_prog->wr, STDOUT_FILENO);
+	BB_EXECVP_or_die(args->argv);
+}
+
+pid_t FAST_FUNC xspawn_piped(char **argv, struct fd_pair *to_prog, struct fd_pair *from_prog)
+{
+	struct piped_child_args args = { argv, to_prog, from_prog };
+	pid_t pid;
+
+	xpiped_pair(*to_prog);
+	xpiped_pair(*from_prog);
+	fflush_all();
+	pid = xclone(piped_child, CLONE_VM | CLONE_VFORK, &args);
+	close(to_prog->rd);
+	close(from_prog->wr);
+	return pid;
+}
+
 void FAST_FUNC bb_clone_parent_waits_and_exits(int (*child_func)(void *), void *arg)
 {
 	int status = wait_for_exitstatus(xclone(child_func, 0, arg));

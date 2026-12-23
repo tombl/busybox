@@ -364,7 +364,7 @@ static char *parse(const char *command, struct interface_defn_t *ifd)
 			break;
 		case '%':
 			{
-				char *nextpercent;
+				const char *nextpercent;
 				char *varvalue;
 
 				command++;
@@ -896,16 +896,15 @@ static struct interfaces_file_t *read_interfaces(const char *filename, struct in
 	while ((buf = xmalloc_fgetline(f)) != NULL) {
 #if ENABLE_DESKTOP
 		/* Trailing "\" concatenates lines */
+//TODO: check how to handle "line\\" (double backslashes)
 		char *p;
 		while ((p = last_char_is(buf, '\\')) != NULL) {
 			*p = '\0';
 			rest_of_line = xmalloc_fgetline(f);
 			if (!rest_of_line)
 				break;
-			p = xasprintf("%s%s", buf, rest_of_line);
-			free(buf);
+			xasprintf_inplace(buf, "%s%s", buf, rest_of_line);
 			free(rest_of_line);
-			buf = p;
 		}
 #endif
 		rest_of_line = buf;
@@ -1145,14 +1144,9 @@ static void set_environ(struct interface_defn_t *iface, const char *mode, const 
 		*pp++ = setlocalenv("%s=%s", "PATH", G.startup_PATH);
 }
 
-struct ifupdown_command_args {
-	char *command;
-};
-
-static int ifupdown_command_child(void *data)
+static int doit_child(void *str)
 {
-	struct ifupdown_command_args *args = data;
-	execle(G.shell, G.shell, "-c", args->command, (char *) NULL, G.my_environ);
+	execle(G.shell, G.shell, "-c", (char *) str, (char *) NULL, G.my_environ);
 	return 127;
 }
 
@@ -1164,10 +1158,9 @@ static int doit(char *str)
 	if (!(option_mask32 & OPT_no_act)) {
 		pid_t child;
 		int status;
-		struct ifupdown_command_args args = { str };
 
 		fflush_all();
-		child = bb_clone(ifupdown_command_child, CLONE_VM | CLONE_VFORK, &args);
+		child = bb_clone(doit_child, CLONE_VM | CLONE_VFORK, str);
 		if (child < 0) /* failure */
 			return 0;
 		safe_waitpid(child, &status, 0);
@@ -1234,40 +1227,12 @@ static int iface_down(struct interface_defn_t *iface)
 }
 
 #if ENABLE_FEATURE_IFUPDOWN_MAPPING
-struct mapping_child_args {
-	char **argv;
-	struct fd_pair input;
-	struct fd_pair output;
-};
-
-static int mapping_child(void *data)
-{
-	struct mapping_child_args *args = data;
-	close(args->input.wr);
-	close(args->output.rd);
-	xmove_fd(args->input.rd, STDIN_FILENO);
-	xmove_fd(args->output.wr, STDOUT_FILENO);
-	BB_EXECVP_or_die(args->argv);
-}
-
 static int popen2(FILE **in, FILE **out, char *command, char *param)
 {
 	char *argv[3] = { command, param, NULL };
 	struct fd_pair infd, outfd;
-	struct mapping_child_args args;
-	pid_t pid;
+	pid_t pid = xspawn_piped(argv, &infd, &outfd);
 
-	xpiped_pair(infd);
-	xpiped_pair(outfd);
-
-	fflush_all();
-	args.argv = argv;
-	args.input = infd;
-	args.output = outfd;
-	pid = xclone(mapping_child, CLONE_VM | CLONE_VFORK, &args);
-	/* parent */
-	close(infd.rd);
-	close(outfd.wr);
 	*in = xfdopen_for_write(infd.wr);
 	*out = xfdopen_for_read(outfd.rd);
 	return pid;

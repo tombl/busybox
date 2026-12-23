@@ -124,57 +124,57 @@ static const char packed_usage[] ALIGN1 = { PACKED_USAGE };
 #endif /* FEATURE_COMPRESS_USAGE */
 
 
+#if ENABLE_SHOW_USAGE
 void FAST_FUNC bb_show_usage(void)
 {
-	if (ENABLE_SHOW_USAGE) {
-		ssize_t FAST_FUNC (*full_write_fn)(const char *) =
-				xfunc_error_retval ? full_write2_str : full_write1_str;
-#ifdef SINGLE_APPLET_STR
-		/* Imagine that this applet is "true". Dont link in printf! */
-		const char *usage_string = unpack_usage_messages();
+	ssize_t FAST_FUNC (*full_write_fn)(const char *) =
+			xfunc_error_retval ? full_write2_str : full_write1_str;
+# ifdef SINGLE_APPLET_STR
+	/* Imagine that this applet is "true". Dont link in printf! */
+	const char *usage_string = unpack_usage_messages();
 
-		if (usage_string) {
-			if (*usage_string == '\b') {
-				full_write_fn("No help available\n");
-			} else {
-				full_write_fn("Usage: "SINGLE_APPLET_STR" ");
-				full_write_fn(usage_string);
-				full_write_fn("\n");
-			}
-			if (ENABLE_FEATURE_CLEAN_UP)
-				dealloc_usage_messages((char*)usage_string);
-		}
-#else
-		const char *p;
-		const char *usage_string = p = unpack_usage_messages();
-		int ap = find_applet_by_name(applet_name);
-
-		if (ap < 0 || usage_string == NULL)
-			xfunc_die();
-		while (ap) {
-			while (*p++) continue;
-			ap--;
-		}
-		full_write_fn(bb_banner);
-		full_write_fn(" multi-call binary.\n"); /* common string */
-		if (*p == '\b')
-			full_write_fn("\nNo help available\n");
-		else {
-			full_write_fn("\nUsage: ");
-			full_write_fn(applet_name);
-			if (p[0]) {
-				if (p[0] != '\n')
-					full_write_fn(" ");
-				full_write_fn(p);
-			}
+	if (usage_string) {
+		if (*usage_string == '\b') {
+			full_write_fn("No help available\n");
+		} else {
+			full_write_fn("Usage: "SINGLE_APPLET_STR" ");
+			full_write_fn(usage_string);
 			full_write_fn("\n");
 		}
 		if (ENABLE_FEATURE_CLEAN_UP)
 			dealloc_usage_messages((char*)usage_string);
-#endif
 	}
+# else
+	const char *p;
+	const char *usage_string = p = unpack_usage_messages();
+	int ap = find_applet_by_name(applet_name);
+
+	if (ap < 0 || usage_string == NULL)
+		xfunc_die();
+	while (ap) {
+		while (*p++) continue;
+		ap--;
+	}
+	full_write_fn(bb_banner);
+	full_write_fn(" multi-call binary.\n"); /* common string */
+	if (*p == '\b')
+		full_write_fn("\nNo help available\n");
+	else {
+		full_write_fn("\nUsage: ");
+		full_write_fn(applet_name);
+		if (p[0]) {
+			if (p[0] != '\n')
+				full_write_fn(" ");
+			full_write_fn(p);
+		}
+		full_write_fn("\n");
+	}
+	if (ENABLE_FEATURE_CLEAN_UP)
+		dealloc_usage_messages((char*)usage_string);
+# endif
 	xfunc_die();
 }
+#endif
 
 int FAST_FUNC find_applet_by_name(const char *name)
 {
@@ -892,14 +892,14 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	if (strcmp(argv[1], "--help") == 0) {
-		/* "busybox --help [<applet>]" */
+		/* "busybox --help [APPLET]" */
 		if (!argv[2]
 #  if ENABLE_FEATURE_SH_STANDALONE && ENABLE_FEATURE_TAB_COMPLETION
 		 || strcmp(argv[2], "busybox") == 0 /* prevent getting "No help available" */
 #  endif
 		)
 			goto help;
-		/* convert to "<applet> --help" */
+		/* convert to "APPLET --help" */
 		applet_name = argv[0] = argv[2];
 		argv[2] = NULL;
 		if (find_applet_by_name(applet_name) >= 0) {
@@ -907,8 +907,16 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
 			xfunc_error_retval = 0;
 			bb_show_usage();
 		} /* else: unknown applet, fall through (causes "applet not found" later) */
-	} else {
-		/* "busybox <applet> arg1 arg2 ..." */
+	}
+#  if ENABLE_FEATURE_VERSION
+	else if (!argv[2] && strcmp(argv[1], "--version") == 0) {
+		full_write1_str(bb_banner); /* reuse const string */
+		full_write1_str("\n");
+		return 0;
+	}
+#  endif
+	else {
+		/* "busybox APPLET arg1 arg2 ..." */
 		argv++;
 		/* We support "busybox /a/path/to/applet args..." too. Allows for
 		 * "#!/bin/busybox"-style wrappers
@@ -1103,8 +1111,11 @@ int main(int argc UNUSED_PARAM, char **argv)
 
 	lbb_prepare("busybox" IF_FEATURE_INDIVIDUAL(, argv));
 # if !ENABLE_BUSYBOX
-	if (argv[1] && is_prefixed_with(bb_basename(argv[0]), "busybox"))
+	if (argv[1] && argv[1][0] != '-' /* do not match "busybox --OPT" */
+	 && is_prefixed_with(bb_basename(argv[0]), "busybox")
+	) {
 		argv++;
+	}
 # endif
 	applet_name = argv[0];
 	if (applet_name[0] == '-')
