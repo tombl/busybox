@@ -5545,13 +5545,13 @@ struct forkshell_args {
 	void *arg;
 };
 
-/* Entered on a fresh stack in a copy of the parent's memory. */
+/* Entered below the parent's frames in a copy of its memory. */
 static int
 forkshell_callback(void *varg)
 {
 	struct forkshell_args *args = varg;
 
-	/* The parent's exception handlers live in frames this stack does not
+	/* The parent's exception handlers live in frames the child does not
 	 * have.  A forked child would unwind to ash_main's handler, which
 	 * exits because shlvl > 0; recreate that ending here. */
 	if (setjmp(main_handler.loc)) {
@@ -5587,25 +5587,16 @@ static int
 forkshell(struct job *jp, union node *n, int mode,
 		forkshell_child_t *child, void *arg)
 {
-	/* Subshells run arbitrary recursive shell code: give them the same
-	 * stack as the main process rather than bb_clone's small one. */
-	enum { CHILD_STACK_SIZE = 8 * 1024 * 1024 };
+	/* The child has its own copy of this stack, so it goes on below our
+	 * frames, as after fork(). CLONE_ROOM is for those of clone(). A stack
+	 * from malloc() would cost more than the rest of the fork: each reuse
+	 * zeroes it, and each fork copies the memory of all the shells above. */
+	enum { CLONE_ROOM = 16 * 1024 };
 	struct forkshell_args args = { jp, n, mode, pending_sig, child, arg };
-	void *stack;
 	int pid;
 
 	TRACE(("forkshell(%%%d, %p, %d) called\n", jobno(jp), n, mode));
-	pid = -1;
-	stack = malloc(CHILD_STACK_SIZE);
-	if (stack) {
-		int err;
-
-		pid = clone(forkshell_callback, (char *)stack + CHILD_STACK_SIZE,
-				SIGCHLD, &args);
-		err = errno;
-		free(stack);
-		errno = err;
-	}
+	pid = clone(forkshell_callback, (char *)&args - CLONE_ROOM, SIGCHLD, &args);
 	if (pid < 0) {
 		TRACE(("Fork failed, errno=%d", errno));
 		if (jp)
