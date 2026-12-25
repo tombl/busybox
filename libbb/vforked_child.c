@@ -46,6 +46,7 @@ static struct {
 		pid_t parent;
 		const void *token;
 		pid_t child; /* 0 until the child has started */
+		volatile sig_atomic_t stop; /* see bb_vfork_catch_stops() */
 		sigset_t mask;
 	} level[MAX_VFORK_DEPTH];
 } vforks;
@@ -102,6 +103,38 @@ int FAST_FUNC bb_daemon(int nochdir, int noclose)
 }
 #endif
 
+/* Runs in a vforked child, whose level is the newest one while it runs */
+static void note_stop(int sig)
+{
+	vforks.level[vforks.depth - 1].stop = (sig == SIGCONT) ? 0 : sig;
+}
+
+/* A vforked child that stops before it execs hangs its parent, which can't
+ * stop, or do anything else, until the child has execed. ^Z sends SIGTSTP to
+ * both, so whoever waits for the parent to stop hangs too. Have the child note
+ * a stop signal instead. Its parent sends it again in bb_vfork_finish(), when
+ * the child has execed, and exec has restored the default action.
+ *
+ * bb_vfork_finish() calls this in the child if the signals aren't blocked. A
+ * child that sets their actions, or that unblocks them, must call it after the
+ * one and before the other. SIGSTOP can't be caught. */
+void FAST_FUNC bb_vfork_catch_stops(void)
+{
+	static const uint8_t sigs[] ALIGN1 = { SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT };
+	struct sigaction catch, old;
+	unsigned i;
+
+	memset(&catch, 0, sizeof(catch));
+	catch.sa_handler = note_stop;
+	catch.sa_flags = SA_RESTART;
+	sigfillset(&catch.sa_mask);
+	for (i = 0; i < ARRAY_SIZE(sigs); i++) {
+		/* Exec resets a caught signal, but not an ignored one */
+		if (sigaction(sigs[i], &catch, &old) == 0 && old.sa_handler == SIG_IGN)
+			sigaction(sigs[i], &old, NULL);
+	}
+}
+
 int FAST_FUNC bb_vforked_child(void)
 {
 	return level_of(current_pid(), vforks.depth) > 0;
@@ -130,6 +163,7 @@ int FAST_FUNC bb_vfork_prepare(const void *token)
 	vforks.level[level].parent = self;
 	vforks.level[level].token = token;
 	vforks.level[level].child = 0;
+	vforks.level[level].stop = 0;
 	vforks.level[level].mask = mask;
 	vforks.depth = level + 1;
 	return 0;
@@ -147,6 +181,7 @@ void FAST_FUNC bb_vfork_finish(pid_t pid, const void *token)
 	int errno_save = errno;
 	sigset_t mask;
 	int restore = 0;
+	int stop;
 
 	if (pid == 0) {
 		/* Our level is the newest, made by our parent. */
@@ -156,6 +191,8 @@ void FAST_FUNC bb_vfork_finish(pid_t pid, const void *token)
 			vforks.level[top].child = current_pid();
 			mask = vforks.level[top].mask;
 			restore = 1;
+			if (!sigismember(&mask, SIGTSTP))
+				bb_vfork_catch_stops();
 		}
 	} else {
 		/* Our level is the newest one we made, recognized by our pid
@@ -176,9 +213,13 @@ void FAST_FUNC bb_vfork_finish(pid_t pid, const void *token)
 				 * above our level is too, unless a killed
 				 * parent left it running. */
 				mask = l->mask;
+				stop = l->stop;
 				barrier();
 				vforks.depth = n;
 				restore = 1;
+				/* Before we unblock our own */
+				if (stop && pid > 0)
+					kill(pid, stop);
 				break;
 			}
 		}

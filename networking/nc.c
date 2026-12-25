@@ -125,8 +125,12 @@ static int nc_exec_child(void *data)
 {
 	struct nc_exec_args *args = data;
 
-	xmove_fd(args->connection_fd, STDIN_FILENO);
-	xdup2(STDIN_FILENO, STDOUT_FILENO);
+	signal(SIGCHLD, SIG_DFL);
+	/* Non-ignored signals revert to SIG_DFL on exec anyway */
+	/*signal(SIGALRM, SIG_DFL);*/
+	xmove_fd(args->connection_fd, 0);
+	xdup2(0, 1);
+	/*xdup2(0, 2); - original nc 1.10 does this, we don't */
 	BB_EXECVP(args->argv[0], args->argv);
 	bb_perror_msg_and_die("can't execute '%s'", args->argv[0]);
 }
@@ -244,6 +248,7 @@ int nc_main(int argc, char **argv)
 
 	/* -e given? */
 	if (execparam) {
+		pid_t pid;
 		/* With more than one -l, repeatedly act as server */
 		if (do_listen > 1) {
 			struct nc_exec_args args = {
@@ -251,14 +256,16 @@ int nc_main(int argc, char **argv)
 				.argv = execparam,
 			};
 
-			xclone(nc_exec_child, CLONE_VM | CLONE_VFORK, &args);
-			/* parent */
 			/* prevent zombies */
 			signal(SIGCHLD, SIG_IGN);
+			xclone(nc_exec_child, CLONE_VM | CLONE_VFORK, &args);
+			/* parent */
 			close(cfd);
+			if (wsecs) /* same as NC_110: every next accept() has restarted timeout */
+				alarm(wsecs);
 			goto accept_again;
 		}
-		/* child, or main thread if only one -l */
+		/* only one -l / no -l */
 		xmove_fd(cfd, 0);
 		xdup2(0, 1);
 		/*xdup2(0, 2); - original nc 1.10 does this, we don't */
