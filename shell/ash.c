@@ -3600,6 +3600,7 @@ unaliascmd(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
 #define FORK_FG    0
 #define FORK_BG    1
 #define FORK_NOJOB 2
+#define FORK_HELD  3
 
 /* mode flags for showjob(s) */
 #define SHOW_ONLY_PGID  0x01    /* show only pgid (jobs -p) */
@@ -5134,6 +5135,7 @@ commandtext(union node *n)
  *      FORK_BG - Fork off a background process.
  *      FORK_NOJOB - Like FORK_FG, but don't give the process its own
  *                   process group even if job control is on.
+ *      FORK_HELD - Like FORK_FG, but the caller hands over the terminal.
  *
  * When job control is turned off, background processes have their standard
  * input redirected to /dev/null (except for the second and later processes
@@ -5313,6 +5315,11 @@ forkparent(struct job *jp, union node *n, int mode, pid_t pid)
 			pgrp = jp->ps[0].ps_pid;
 		/* This can fail because we are doing it in the child also */
 		setpgid(pid, pgrp);
+		/* The child has left our group, but may not run for a while.
+		 * Until the terminal follows it, ^C reaches only us. If it is
+		 * no longer ours, the child ran and took it already. */
+		if (mode == FORK_FG && tcgetpgrp(ttyfd) == rootpid)
+			tcsetpgrp(ttyfd, pgrp);
 	}
 #endif
 	if (mode == FORK_BG) {
@@ -5331,10 +5338,21 @@ forkparent(struct job *jp, union node *n, int mode, pid_t pid)
 	}
 }
 
+/* Whether ^C arrived since pending_sig was old_sig. A fork loses one in
+ * three ways: clone() blocks signals before it forks, and a child does not
+ * inherit pending ones; a child about to reset our traps can still run one;
+ * and the terminal's signals reach only us until a job has the terminal. */
+static int
+got_sigint_since(int old_sig)
+{
+	return pending_sig == SIGINT && old_sig != SIGINT;
+}
+
 struct forkshell_args {
 	struct job *jp;
 	union node *n;
 	int mode;
+	int old_sig;
 	forkshell_child_t *child;
 	void *arg;
 };
@@ -5357,8 +5375,24 @@ forkshell_callback(void *varg)
 
 	CLEAR_RANDOM_T(&random_gen); /* or else $RANDOM repeats in child */
 	forkchild(args->jp, args->n, args->mode);
+	if (args->mode != FORK_BG && got_sigint_since(args->old_sig))
+		raise(SIGINT);
 	args->child(args->arg);
 	/* NOTREACHED */
+}
+
+/* A foreground pipeline's members wait for EOF on this pipe, so that none uses
+ * the terminal before all of them exist and evalpipe() has handed it over. */
+static int held_fd[2] = { -1, -1 };
+
+static void
+release_pipeline(void)
+{
+	if (held_fd[0] >= 0) {
+		close(held_fd[0]);
+		close(held_fd[1]);
+		held_fd[0] = -1;
+	}
 }
 
 /* jp and n are NULL when called by openhere() for heredoc support */
@@ -5369,7 +5403,7 @@ forkshell(struct job *jp, union node *n, int mode,
 	/* Subshells run arbitrary recursive shell code: give them the same
 	 * stack as the main process rather than bb_clone's small one. */
 	enum { CHILD_STACK_SIZE = 8 * 1024 * 1024 };
-	struct forkshell_args args = { jp, n, mode, child, arg };
+	struct forkshell_args args = { jp, n, mode, pending_sig, child, arg };
 	void *stack;
 	int pid;
 
@@ -5389,9 +5423,12 @@ forkshell(struct job *jp, union node *n, int mode,
 		TRACE(("Fork failed, errno=%d", errno));
 		if (jp)
 			freejob(jp);
+		release_pipeline();
 		ash_msg_and_raise_perror("can't fork");
 	}
 	forkparent(jp, n, mode, pid);
+	if (mode != FORK_BG && got_sigint_since(args.old_sig))
+		kill(pid, SIGINT);
 	return pid;
 }
 
@@ -9808,6 +9845,14 @@ evalpipe_child(void *varg)
 	int *pip = args->pip;
 
 	INT_ON;
+	if (held_fd[0] >= 0) {
+		char c;
+
+		close(held_fd[1]);
+		safe_read(held_fd[0], &c, 1);
+		close(held_fd[0]);
+		held_fd[0] = -1;
+	}
 	if (pip[1] >= 0) {
 		close(pip[0]);
 	}
@@ -9833,6 +9878,8 @@ evalpipe(union node *n, int flags)
 	int prevfd;
 	int pip[2];
 	int status = 0;
+	int mode = n->npipe.pipe_backgnd;
+	int old_sig = pending_sig;
 
 	TRACE(("evalpipe(0x%lx) called\n", (long)n));
 	pipelen = 0;
@@ -9843,6 +9890,15 @@ evalpipe(union node *n, int flags)
 	if (n->npipe.pipe_backgnd == 0)
 		get_tty_state();
 	jp = makejob(/*n,*/ pipelen);
+#if JOBS
+	if (mode == FORK_FG && jp->jobctl && pipelen > 1) {
+		if (pipe(held_fd) < 0) {
+			held_fd[0] = -1;
+			ash_msg_and_raise_perror("can't create pipe");
+		}
+		mode = FORK_HELD;
+	}
+#endif
 	prevfd = -1;
 	for (lp = n->npipe.cmdlist; lp; lp = lp->next) {
 		prehash(lp->n);
@@ -9850,6 +9906,7 @@ evalpipe(union node *n, int flags)
 		if (lp->next) {
 			if (pipe(pip) < 0) {
 				close(prevfd);
+				release_pipeline();
 				ash_msg_and_raise_perror("can't create pipe");
 			}
 		}
@@ -9857,7 +9914,7 @@ evalpipe(union node *n, int flags)
 		args.flags = flags;
 		args.prevfd = prevfd;
 		args.pip = pip;
-		forkshell(jp, lp->n, n->npipe.pipe_backgnd, evalpipe_child, &args);
+		forkshell(jp, lp->n, mode, evalpipe_child, &args);
 		/* parent */
 		if (prevfd >= 0)
 			close(prevfd);
@@ -9866,6 +9923,14 @@ evalpipe(union node *n, int flags)
 		if (pip[1] != -1)
 			close(pip[1]);
 	}
+#if JOBS
+	if (mode == FORK_HELD) {
+		tcsetpgrp(ttyfd, jp->ps[0].ps_pid);
+		if (got_sigint_since(old_sig))
+			killpg(jp->ps[0].ps_pid, SIGINT);
+		release_pipeline();
+	}
+#endif
 	if (n->npipe.pipe_backgnd == 0) {
 		status = waitforjob(jp);
 		TRACE(("evalpipe:  job done exit status %d\n", status));
